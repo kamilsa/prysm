@@ -48,6 +48,16 @@ func (a *data) ParentBeaconBlockRoot() ([]byte, error) {
 	return a.parentBeaconBlockRoot, nil
 }
 
+func (a *data) SlotNumber() (uint64, error) {
+	if a == nil {
+		return 0, errNilPayloadAttribute
+	}
+	if a.version < version.Gloas {
+		return 0, consensus_types.ErrNotSupported("SlotNumber", a.version)
+	}
+	return a.slotNumber, nil
+}
+
 // PbV1 returns the payload attribute in version 1.
 func (a *data) PbV1() (*enginev1.PayloadAttributes, error) {
 	if a == nil {
@@ -105,6 +115,27 @@ func (a *data) PbV3() (*enginev1.PayloadAttributesV3, error) {
 	}, nil
 }
 
+// PbV4 returns the payload attribute in version 4.
+func (a *data) PbV4() (*enginev1.PayloadAttributesV4, error) {
+	if a == nil {
+		return nil, errNilPayloadAttribute
+	}
+	if a.version < version.Gloas {
+		return nil, consensus_types.ErrNotSupported("PbV4", a.version)
+	}
+	if a.timeStamp == 0 && len(a.prevRandao) == 0 && len(a.parentBeaconBlockRoot) == 0 {
+		return nil, nil
+	}
+	return &enginev1.PayloadAttributesV4{
+		Timestamp:             a.timeStamp,
+		PrevRandao:            a.prevRandao,
+		SuggestedFeeRecipient: a.suggestedFeeRecipient,
+		Withdrawals:           a.withdrawals,
+		ParentBeaconBlockRoot: a.parentBeaconBlockRoot,
+		SlotNumber:            a.slotNumber,
+	}, nil
+}
+
 // IsEmpty returns whether the given payload attribute is empty
 func (a *data) IsEmpty() bool {
 	if a == nil {
@@ -123,6 +154,9 @@ func (a *data) IsEmpty() bool {
 		return false
 	}
 	if a.Version() >= version.Deneb && len(a.parentBeaconBlockRoot) != 0 {
+		return false
+	}
+	if a.Version() >= version.Gloas && a.slotNumber != 0 {
 		return false
 	}
 	return true

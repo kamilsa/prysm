@@ -418,6 +418,101 @@ func ComputeCellsAndProofsFromStructured(commitmentCount uint64, blobsAndProofs 
 	}, nil
 }
 
+// ComputeCellsAndProofsFromBlobCells converts an engine_getBlobsV4 response into
+// complete blob rows for full data-column construction and partial columns for
+// any individual cells the execution client returned.
+func ComputeCellsAndProofsFromBlobCells(
+	commitmentCount uint64,
+	columnIndices []uint64,
+	blobCellsAndProofs []*pb.BlobCellsAndProofsV1,
+	src ConstructionPopulator,
+) (StructuredCellsAndProofs, []blocks.PartialDataColumn, error) {
+	if blobCellsAndProofs == nil {
+		return StructuredCellsAndProofs{Included: bitfield.NewBitlist(commitmentCount)}, nil, nil
+	}
+	if uint64(len(blobCellsAndProofs)) != commitmentCount {
+		return StructuredCellsAndProofs{}, nil, errors.New("blob cells and proofs count does not match commitment count")
+	}
+
+	info, err := src.extract()
+	if err != nil {
+		return StructuredCellsAndProofs{}, nil, errors.Wrap(err, "extract block info")
+	}
+
+	partialColumns := make([]blocks.PartialDataColumn, fieldparams.NumberOfColumns)
+	for i := range partialColumns {
+		partialColumn, err := blocks.NewPartialDataColumn(src.Root(), info.signedBlockHeader, uint64(i), info.kzgCommitments, info.kzgInclusionProof)
+		if err != nil {
+			return StructuredCellsAndProofs{}, nil, errors.Wrap(err, "new partial data column")
+		}
+		partialColumns[i] = partialColumn
+	}
+
+	included := bitfield.NewBitlist(commitmentCount)
+	cellsPerBlob := make([][]kzg.Cell, 0, len(blobCellsAndProofs))
+	proofsPerBlob := make([][]kzg.Proof, 0, len(blobCellsAndProofs))
+
+	allColumnsRequested := len(columnIndices) == fieldparams.NumberOfColumns
+	for blobIndex, blobCellsAndProof := range blobCellsAndProofs {
+		if blobCellsAndProof == nil {
+			continue
+		}
+		if len(blobCellsAndProof.BlobCells) != len(columnIndices) {
+			return StructuredCellsAndProofs{}, nil, errors.New("blob cells count does not match requested column count")
+		}
+		if len(blobCellsAndProof.Proofs) != len(columnIndices) {
+			return StructuredCellsAndProofs{}, nil, errors.New("proofs count does not match requested column count")
+		}
+
+		completeBlob := allColumnsRequested
+		cells := make([]kzg.Cell, fieldparams.NumberOfColumns)
+		proofs := make([]kzg.Proof, fieldparams.NumberOfColumns)
+		for responseIndex, columnIndex := range columnIndices {
+			if columnIndex >= fieldparams.NumberOfColumns {
+				return StructuredCellsAndProofs{}, nil, errors.New("requested column index is out of range")
+			}
+			columnPosition := int(columnIndex)
+
+			cellBytes := blobCellsAndProof.BlobCells[responseIndex]
+			proofBytes := blobCellsAndProof.Proofs[responseIndex]
+			if cellBytes == nil || proofBytes == nil {
+				if cellBytes != nil || proofBytes != nil {
+					return StructuredCellsAndProofs{}, nil, errors.New("cell and proof availability mismatch")
+				}
+				completeBlob = false
+				continue
+			}
+
+			if len(cellBytes) != kzg.BytesPerCell {
+				return StructuredCellsAndProofs{}, nil, errors.New("wrong KZG cell size")
+			}
+			if len(proofBytes) != kzg.BytesPerProof {
+				return StructuredCellsAndProofs{}, nil, errors.New("wrong KZG proof size")
+			}
+
+			var cell kzg.Cell
+			copy(cell[:], cellBytes)
+			var proof kzg.Proof
+			copy(proof[:], proofBytes)
+			cells[columnPosition] = cell
+			proofs[columnPosition] = proof
+			partialColumns[columnPosition].ExtendFromVerifiedCell(uint64(blobIndex), cellBytes, proofBytes)
+		}
+
+		if completeBlob {
+			included.SetBitAt(uint64(blobIndex), true)
+			cellsPerBlob = append(cellsPerBlob, cells)
+			proofsPerBlob = append(proofsPerBlob, proofs)
+		}
+	}
+
+	return StructuredCellsAndProofs{
+		Included:      included,
+		CellsPerBlob:  cellsPerBlob,
+		ProofsPerBlob: proofsPerBlob,
+	}, partialColumns, nil
+}
+
 // ReconstructBlobs reconstructs blobs from data column sidecars without computing KZG proofs or creating sidecars.
 // This is an optimized version for when only the blob data is needed (e.g., for the GetBlobs endpoint).
 // The following constraints must be satisfied:

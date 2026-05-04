@@ -2323,6 +2323,42 @@ func forkchoiceUpdateSetupV2(t *testing.T, fcs *pb.ForkchoiceState, att *pb.Payl
 	return service
 }
 
+func forkchoiceUpdateSetupV4(t *testing.T, fcs *pb.ForkchoiceState, att *pb.PayloadAttributesV4, res *ForkchoiceUpdatedResponse) *Service {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		defer func() {
+			require.NoError(t, r.Body.Close())
+		}()
+		enc, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		jsonRequestString := string(enc)
+
+		forkChoiceStateReq, err := json.Marshal(fcs)
+		require.NoError(t, err)
+		payloadAttrsReq, err := json.Marshal(att)
+		require.NoError(t, err)
+
+		require.Equal(t, true, strings.Contains(jsonRequestString, ForkchoiceUpdatedMethodV4))
+		require.Equal(t, true, strings.Contains(jsonRequestString, string(forkChoiceStateReq)))
+		require.Equal(t, true, strings.Contains(jsonRequestString, string(payloadAttrsReq)))
+		require.Equal(t, true, strings.Contains(jsonRequestString, ",null]"))
+		resp := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  res,
+		}
+		err = json.NewEncoder(w).Encode(resp)
+		require.NoError(t, err)
+	}))
+
+	rpcClient, err := rpc.DialHTTP(srv.URL)
+	require.NoError(t, err)
+
+	service := &Service{}
+	service.rpcClient = rpcClient
+	return service
+}
+
 func newPayloadSetup(t *testing.T, status *pb.PayloadStatus, payload *pb.ExecutionPayload) *Service {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -2721,6 +2757,77 @@ func TestConstructDataColumnSidecars(t *testing.T) {
 	// 	_, err := client.ConstructDataColumnSidecars(ctx, peerdas.PopulateFromBlock(roBlock))
 	// 	require.ErrorContains(t, "fetch cells and proofs from execution client", err)
 	// })
+}
+
+func TestGetBlobsV4(t *testing.T) {
+	const indicesBitarray = "0xffffffffffffffffffffffffffffffff"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		defer func() {
+			require.NoError(t, r.Body.Close())
+		}()
+		enc, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		jsonRequestString := string(enc)
+		require.Equal(t, true, strings.Contains(jsonRequestString, GetBlobsV4))
+		require.Equal(t, true, strings.Contains(jsonRequestString, indicesBitarray))
+
+		respJSON := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": []any{
+				map[string]any{
+					"blob_cells": []any{"0x0102", nil},
+					"proofs":     []any{"0x0304", nil},
+				},
+				nil,
+			},
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(respJSON))
+	}))
+	defer srv.Close()
+
+	rpcClient, err := rpc.DialHTTP(srv.URL)
+	require.NoError(t, err)
+	defer rpcClient.Close()
+
+	client := &Service{
+		rpcClient:       rpcClient,
+		capabilityCache: &capabilityCache{capabilities: map[string]any{GetBlobsV4: nil}},
+	}
+	result, err := client.GetBlobsV4(context.Background(), []common.Hash{{1}}, allGetBlobsV4IndicesBitarray())
+	require.NoError(t, err)
+	require.Equal(t, 2, len(result))
+	require.DeepEqual(t, []byte{1, 2}, result[0].BlobCells[0])
+	require.DeepEqual(t, []byte(nil), result[0].BlobCells[1])
+	require.DeepEqual(t, []byte{3, 4}, result[0].Proofs[0])
+	require.Equal(t, (*pb.BlobCellsAndProofsV1)(nil), result[1])
+}
+
+func TestForkchoiceUpdatedV4(t *testing.T) {
+	forkChoiceState := &pb.ForkchoiceState{
+		HeadBlockHash:      []byte("head"),
+		SafeBlockHash:      []byte("safe"),
+		FinalizedBlockHash: []byte("finalized"),
+	}
+	payloadAttributes := &pb.PayloadAttributesV4{
+		Timestamp:             1,
+		PrevRandao:            []byte("random"),
+		SuggestedFeeRecipient: []byte("suggestedFeeRecipient"),
+		Withdrawals:           []*pb.Withdrawal{{ValidatorIndex: 1, Amount: 1}},
+		ParentBeaconBlockRoot: []byte("parent"),
+		SlotNumber:            12,
+	}
+	p, err := payloadattribute.New(payloadAttributes)
+	require.NoError(t, err)
+	want, ok := fixtures()["ForkchoiceUpdatedResponse"].(*ForkchoiceUpdatedResponse)
+	require.Equal(t, true, ok)
+	srv := forkchoiceUpdateSetupV4(t, forkChoiceState, payloadAttributes, want)
+
+	payloadID, validHash, err := srv.ForkchoiceUpdated(context.Background(), forkChoiceState, p)
+	require.NoError(t, err)
+	require.DeepEqual(t, want.Status.LatestValidHash, validHash)
+	require.DeepEqual(t, want.PayloadId, payloadID)
 }
 
 func createRandomKzgCommitments(t *testing.T, num int) [][]byte {

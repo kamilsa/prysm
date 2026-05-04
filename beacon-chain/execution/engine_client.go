@@ -59,6 +59,8 @@ var (
 		GetPayloadMethodV5,
 		GetBlobsV2,
 		GetBlobsV3,
+		ForkchoiceUpdatedMethodV4,
+		GetBlobsV4,
 	}
 )
 
@@ -86,6 +88,8 @@ const (
 	ForkchoiceUpdatedMethodV2 = "engine_forkchoiceUpdatedV2"
 	// ForkchoiceUpdatedMethodV3 v3 request string for JSON-RPC.
 	ForkchoiceUpdatedMethodV3 = "engine_forkchoiceUpdatedV3"
+	// ForkchoiceUpdatedMethodV4 v4 request string for JSON-RPC.
+	ForkchoiceUpdatedMethodV4 = "engine_forkchoiceUpdatedV4"
 	// GetPayloadMethod v1 request string for JSON-RPC.
 	GetPayloadMethod = "engine_getPayloadV1"
 	// GetPayloadMethodV2 v2 request string for JSON-RPC.
@@ -114,11 +118,15 @@ const (
 	GetClientVersionV1 = "engine_getClientVersionV1"
 	// GetBlobsV3 request string for JSON-RPC.
 	GetBlobsV3 = "engine_getBlobsV3"
+	// GetBlobsV4 request string for JSON-RPC.
+	GetBlobsV4 = "engine_getBlobsV4"
 	// Defines the seconds before timing out engine endpoints with non-block execution semantics.
 	defaultEngineTimeout = time.Second
 )
 
 var errInvalidPayloadBodyResponse = errors.New("engine api payload body response is invalid")
+
+const getBlobsV4IndicesBitarrayLength = 16
 
 // ForkchoiceUpdatedResponse is the response kind received by the
 // engine_forkchoiceUpdatedV1 endpoint.
@@ -269,6 +277,15 @@ func (s *Service) ForkchoiceUpdated(
 			return nil, nil, err
 		}
 		err = s.rpcClient.CallContext(ctx, result, ForkchoiceUpdatedMethodV3, state, a)
+		if err != nil {
+			return nil, nil, handleRPCError(err)
+		}
+	case version.Gloas:
+		a, err := attrs.PbV4()
+		if err != nil {
+			return nil, nil, err
+		}
+		err = s.rpcClient.CallContext(ctx, result, ForkchoiceUpdatedMethodV4, state, a, nil)
 		if err != nil {
 			return nil, nil, handleRPCError(err)
 		}
@@ -643,6 +660,26 @@ func (s *Service) GetBlobsV3(ctx context.Context, versionedHashes []common.Hash)
 	return result, handleRPCError(err)
 }
 
+func (s *Service) GetBlobsV4(ctx context.Context, versionedHashes []common.Hash, indicesBitarray []byte) ([]*pb.BlobCellsAndProofsV1, error) {
+	ctx, span := trace.StartSpan(ctx, "powchain.engine-api-client.GetBlobsV4")
+	defer span.End()
+	start := time.Now()
+
+	if !s.capabilityCache.has(GetBlobsV4) {
+		return nil, errors.New(fmt.Sprintf("%s is not supported", GetBlobsV4))
+	}
+
+	if len(indicesBitarray) != getBlobsV4IndicesBitarrayLength {
+		return nil, errors.Errorf("indices bitarray must be %d bytes", getBlobsV4IndicesBitarrayLength)
+	}
+
+	getBlobsV4RequestsTotal.Inc()
+	var result []*pb.BlobCellsAndProofsV1
+	err := s.rpcClient.CallContext(ctx, &result, GetBlobsV4, versionedHashes, hexutil.Bytes(indicesBitarray))
+	getBlobsV4Latency.Observe(time.Since(start).Seconds())
+	return result, handleRPCError(err)
+}
+
 // ReconstructFullBlock takes in a blinded beacon block and reconstructs
 // a beacon block with a full execution payload via the engine API.
 func (s *Service) ReconstructFullBlock(
@@ -941,6 +978,14 @@ func (s *Service) ConstructDataColumnSidecars(ctx context.Context, populator pee
 	if err != nil {
 		return nil, nil, wrapWithBlockRoot(err, root, "commitments")
 	}
+	if s.useV4() {
+		dataColumns, partialColumns, err := s.constructDataColumnSidecarsFromGetBlobsV4(ctx, populator, commitments)
+		if err != nil {
+			return nil, nil, wrapWithBlockRoot(err, root, "construct data column sidecars from get blobs V4")
+		}
+		return dataColumns, partialColumns, nil
+	}
+
 	cp, err := s.fetchCellsAndProofsFromExecution(ctx, commitments)
 	if err != nil {
 		return nil, nil, wrapWithBlockRoot(err, root, "fetch cells and proofs from execution client")
@@ -1016,8 +1061,77 @@ func (s *Service) fetchCellsAndProofsFromExecution(ctx context.Context, kzgCommi
 	return result, nil
 }
 
+func (s *Service) constructDataColumnSidecarsFromGetBlobsV4(
+	ctx context.Context,
+	populator peerdas.ConstructionPopulator,
+	kzgCommitments [][]byte,
+) ([]blocks.VerifiedRODataColumn, []blocks.PartialDataColumn, error) {
+	versionedHashes := make([]common.Hash, 0, len(kzgCommitments))
+	for _, commitment := range kzgCommitments {
+		versionedHashes = append(versionedHashes, primitives.ConvertKzgCommitmentToVersionedHash(commitment))
+	}
+
+	indicesBitarray := allGetBlobsV4IndicesBitarray()
+	blobCellsAndProofs, err := s.GetBlobsV4(ctx, versionedHashes, indicesBitarray)
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "get blobs V4")
+	}
+
+	columnIndices := allGetBlobsV4ColumnIndices()
+	cp, partialColumns, err := peerdas.ComputeCellsAndProofsFromBlobCells(uint64(len(kzgCommitments)), columnIndices, blobCellsAndProofs, populator)
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "compute cells and proofs from blob cells")
+	}
+
+	if cp.Included.Count() == uint64(len(kzgCommitments)) {
+		getBlobsV4CompleteResponsesTotal.Inc()
+	} else if hasAnyPartialColumnCells(partialColumns) {
+		getBlobsV4PartialResponsesTotal.Inc()
+	}
+
+	if cp.Included.Count() != uint64(len(kzgCommitments)) {
+		return nil, partialColumns, nil
+	}
+
+	roSidecars, err := peerdas.DataColumnSidecars(cp.CellsPerBlob, cp.ProofsPerBlob, populator)
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "data column sidecars from V4 cells")
+	}
+
+	return upgradeSidecarsToVerifiedSidecars(roSidecars), partialColumns, nil
+}
+
+func allGetBlobsV4IndicesBitarray() []byte {
+	indices := make([]byte, getBlobsV4IndicesBitarrayLength)
+	for i := range indices {
+		indices[i] = 0xff
+	}
+	return indices
+}
+
+func allGetBlobsV4ColumnIndices() []uint64 {
+	indices := make([]uint64, fieldparams.NumberOfColumns)
+	for i := range indices {
+		indices[i] = uint64(i)
+	}
+	return indices
+}
+
+func hasAnyPartialColumnCells(partialColumns []blocks.PartialDataColumn) bool {
+	for _, column := range partialColumns {
+		if column.Included.Count() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) useV3() bool {
 	return s.capabilityCache.has(GetBlobsV3) && s.partialColumnsSupported
+}
+
+func (s *Service) useV4() bool {
+	return s.capabilityCache.has(GetBlobsV4) && s.partialColumnsSupported
 }
 
 // upgradeSidecarsToVerifiedSidecars upgrades a list of data column sidecars into verified data column sidecars.

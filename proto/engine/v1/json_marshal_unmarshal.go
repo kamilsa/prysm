@@ -677,6 +677,15 @@ type payloadAttributesV3JSON struct {
 	ParentBeaconBlockRoot hexutil.Bytes  `json:"parentBeaconBlockRoot"`
 }
 
+type payloadAttributesV4JSON struct {
+	Timestamp             hexutil.Uint64 `json:"timestamp"`
+	PrevRandao            hexutil.Bytes  `json:"prevRandao"`
+	SuggestedFeeRecipient hexutil.Bytes  `json:"suggestedFeeRecipient"`
+	Withdrawals           []*Withdrawal  `json:"withdrawals"`
+	ParentBeaconBlockRoot hexutil.Bytes  `json:"parentBeaconBlockRoot"`
+	SlotNumber            hexutil.Uint64 `json:"slotNumber"`
+}
+
 // MarshalJSON --
 func (p *PayloadAttributes) MarshalJSON() ([]byte, error) {
 	return json.Marshal(payloadAttributesJSON{
@@ -713,6 +722,22 @@ func (p *PayloadAttributesV3) MarshalJSON() ([]byte, error) {
 		SuggestedFeeRecipient: p.SuggestedFeeRecipient,
 		Withdrawals:           withdrawals,
 		ParentBeaconBlockRoot: p.ParentBeaconBlockRoot,
+	})
+}
+
+func (p *PayloadAttributesV4) MarshalJSON() ([]byte, error) {
+	withdrawals := p.Withdrawals
+	if withdrawals == nil {
+		withdrawals = make([]*Withdrawal, 0)
+	}
+
+	return json.Marshal(payloadAttributesV4JSON{
+		Timestamp:             hexutil.Uint64(p.Timestamp),
+		PrevRandao:            p.PrevRandao,
+		SuggestedFeeRecipient: p.SuggestedFeeRecipient,
+		Withdrawals:           withdrawals,
+		ParentBeaconBlockRoot: p.ParentBeaconBlockRoot,
+		SlotNumber:            hexutil.Uint64(p.SlotNumber),
 	})
 }
 
@@ -761,6 +786,25 @@ func (p *PayloadAttributesV3) UnmarshalJSON(enc []byte) error {
 	}
 	p.Withdrawals = withdrawals
 	p.ParentBeaconBlockRoot = dec.ParentBeaconBlockRoot
+	return nil
+}
+
+func (p *PayloadAttributesV4) UnmarshalJSON(enc []byte) error {
+	dec := payloadAttributesV4JSON{}
+	if err := json.Unmarshal(enc, &dec); err != nil {
+		return err
+	}
+	*p = PayloadAttributesV4{}
+	p.Timestamp = uint64(dec.Timestamp)
+	p.PrevRandao = dec.PrevRandao
+	p.SuggestedFeeRecipient = dec.SuggestedFeeRecipient
+	withdrawals := dec.Withdrawals
+	if withdrawals == nil {
+		withdrawals = make([]*Withdrawal, 0)
+	}
+	p.Withdrawals = withdrawals
+	p.ParentBeaconBlockRoot = dec.ParentBeaconBlockRoot
+	p.SlotNumber = uint64(dec.SlotNumber)
 	return nil
 }
 
@@ -1454,6 +1498,58 @@ func (b *BlobAndProofV2) UnmarshalJSON(enc []byte) error {
 		proofs[i] = bytesutil.PadTo(p[:], fieldparams.BLSPubkeyLength)
 	}
 	b.KzgProofs = proofs
+
+	return nil
+}
+
+type BlobCellsAndProofsV1Json struct {
+	BlobCells []*hexutil.Bytes `json:"blob_cells"`
+	Proofs    []*hexutil.Bytes `json:"proofs"`
+}
+
+func (b *BlobCellsAndProofsV1) MarshalJSON() ([]byte, error) {
+	enc := BlobCellsAndProofsV1Json{
+		BlobCells: make([]*hexutil.Bytes, len(b.BlobCells)),
+		Proofs:    make([]*hexutil.Bytes, len(b.Proofs)),
+	}
+	for i, cell := range b.BlobCells {
+		if cell == nil {
+			continue
+		}
+		cellBytes := hexutil.Bytes(cell)
+		enc.BlobCells[i] = &cellBytes
+	}
+	for i, proof := range b.Proofs {
+		if proof == nil {
+			continue
+		}
+		proofBytes := hexutil.Bytes(proof)
+		enc.Proofs[i] = &proofBytes
+	}
+	return json.Marshal(enc)
+}
+
+func (b *BlobCellsAndProofsV1) UnmarshalJSON(enc []byte) error {
+	var dec BlobCellsAndProofsV1Json
+	if err := json.Unmarshal(enc, &dec); err != nil {
+		return err
+	}
+
+	b.BlobCells = make([][]byte, len(dec.BlobCells))
+	for i, cell := range dec.BlobCells {
+		if cell == nil {
+			continue
+		}
+		b.BlobCells[i] = append([]byte(nil), (*cell)...)
+	}
+
+	b.Proofs = make([][]byte, len(dec.Proofs))
+	for i, proof := range dec.Proofs {
+		if proof == nil {
+			continue
+		}
+		b.Proofs[i] = append([]byte(nil), (*proof)...)
+	}
 
 	return nil
 }

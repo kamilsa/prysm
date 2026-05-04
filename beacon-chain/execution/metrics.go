@@ -53,6 +53,25 @@ var (
 			Buckets: []float64{0.025, 0.05, 0.1, 0.2, 0.5, 1, 2, 4},
 		},
 	)
+	getBlobsV4RequestsTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "beacon_engine_getBlobsV4_requests_total",
+		Help: "Total number of engine_getBlobsV4 requests sent",
+	})
+	getBlobsV4CompleteResponsesTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "beacon_engine_getBlobsV4_complete_responses_total",
+		Help: "Total number of complete engine_getBlobsV4 successful responses received",
+	})
+	getBlobsV4PartialResponsesTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "beacon_engine_getBlobsV4_partial_responses_total",
+		Help: "Total number of engine_getBlobsV4 partial responses received",
+	})
+	getBlobsV4Latency = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "beacon_engine_getBlobsV4_request_duration_seconds",
+			Help:    "Duration of engine_getBlobsV4 requests in seconds",
+			Buckets: []float64{0.025, 0.05, 0.1, 0.2, 0.5, 1, 2, 4},
+		},
+	)
 	errParseCount = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "execution_parse_error_count",
 		Help: "The number of errors that occurred while parsing execution payload",
